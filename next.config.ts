@@ -6,9 +6,20 @@ const scriptSrc = isDev
   ? "script-src 'self' 'unsafe-inline' 'unsafe-eval'"
   : "script-src 'self' 'unsafe-inline'";
 
+// Vercel Blob client uploads go directly browser → blob host. Allow:
+//   - https://vercel.com (the upload coordinator API @vercel/blob calls)
+//   - https://blob.vercel-storage.com (legacy upload coordinator)
+//   - https://*.public.blob.vercel-storage.com (public store hosts)
+//   - https://*.private.blob.vercel-storage.com (private store hosts)
+const blobHosts =
+  'https://vercel.com ' +
+  'https://blob.vercel-storage.com ' +
+  'https://*.public.blob.vercel-storage.com ' +
+  'https://*.private.blob.vercel-storage.com';
+
 const connectSrc = isDev
-  ? "connect-src 'self' ws: wss:"
-  : "connect-src 'self'";
+  ? `connect-src 'self' ws: wss: ${blobHosts}`
+  : `connect-src 'self' ${blobHosts}`;
 
 const securityHeaders = [
   {
