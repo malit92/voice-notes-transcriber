@@ -9,6 +9,7 @@ import { ProcessingStatus } from '@/components/ProcessingStatus';
 import { ResultView } from '@/components/ResultView';
 import { ErrorCard } from '@/components/ErrorCard';
 import { Footer } from '@/components/Footer';
+import { InstallHint } from '@/components/InstallHint';
 import { TranscriptionError, transcribeFile } from '@/lib/api-client';
 import type { AppAction, AppError, AppState } from '@/types';
 
@@ -155,6 +156,7 @@ export default function HomePage() {
         )}
       </main>
       <Footer />
+      <InstallHint />
     </>
   );
 }
