@@ -1,8 +1,10 @@
 import type { NextRequest } from 'next/server';
 import OpenAI, { toFile } from 'openai';
+import { del } from '@vercel/blob';
+import { z } from 'zod';
 import { env } from '@/lib/env';
 import { rateLimit } from '@/lib/rate-limit';
-import { validateAudioFile } from '@/lib/validation';
+import { MAX_BYTES, ACCEPTED_EXTENSIONS } from '@/lib/validation';
 import { cleanupTranscript } from '@/lib/cleanup';
 import {
   transcodeToMp3,
@@ -26,24 +28,7 @@ export async function POST(req: NextRequest) {
     return jsonError('RATE_LIMIT', 'Too many requests. Please wait a minute.', 429);
   }
 
-  let formData: FormData;
-  try {
-    formData = await req.formData();
-  } catch {
-    return jsonError('INVALID_FORMAT', 'Could not parse the upload.', 400);
-  }
-
-  const file = formData.get('file');
-  if (!(file instanceof File)) {
-    return jsonError('INVALID_FORMAT', 'No audio file received.', 400);
-  }
-
-  const validation = validateAudioFile(file);
-  if (!validation.ok) {
-    return jsonError(validation.code, validation.message, 400);
-  }
-
-  const ALLOWED_LANGS = new Set([
+  const ALLOWED_LANGS = [
     'auto',
     'ru',
     'en',
@@ -58,11 +43,55 @@ export async function POST(req: NextRequest) {
     'pl',
     'zh',
     'ja',
-  ]);
-  const langRaw = formData.get('language');
-  const languageInput =
-    typeof langRaw === 'string' && ALLOWED_LANGS.has(langRaw) ? langRaw : 'auto';
+  ] as const;
+
+  const requestSchema = z.object({
+    blobUrl: z.string().url(),
+    filename: z.string().min(1).max(300),
+    language: z.enum(ALLOWED_LANGS).optional(),
+  });
+
+  let body: unknown;
+  try {
+    body = await req.json();
+  } catch {
+    return jsonError('INVALID_FORMAT', 'Could not parse the request body.', 400);
+  }
+
+  const parsed = requestSchema.safeParse(body);
+  if (!parsed.success) {
+    return jsonError('INVALID_FORMAT', 'Invalid request payload.', 400);
+  }
+
+  const { blobUrl, filename } = parsed.data;
+  const languageInput = parsed.data.language ?? 'auto';
   const language = languageInput === 'auto' ? undefined : languageInput;
+
+  // Validate filename extension client-side check (defence in depth — the
+  // /api/blob-upload route also enforces it before the upload is allowed).
+  const lowerName = filename.toLowerCase();
+  const hasValidExt = ACCEPTED_EXTENSIONS.some((ext) =>
+    lowerName.endsWith(ext)
+  );
+  if (!hasValidExt) {
+    return jsonError(
+      'INVALID_FORMAT',
+      `Unsupported format. Use ${ACCEPTED_EXTENSIONS.join(', ')}.`,
+      400
+    );
+  }
+
+  // Refuse to fetch arbitrary URLs — only the project's own blob host.
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(blobUrl);
+  } catch {
+    return jsonError('INVALID_FORMAT', 'Invalid blob URL.', 400);
+  }
+  if (!parsedUrl.hostname.endsWith('.public.blob.vercel-storage.com') &&
+      !parsedUrl.hostname.endsWith('.private.blob.vercel-storage.com')) {
+    return jsonError('INVALID_FORMAT', 'Blob URL is not on Vercel Blob.', 400);
+  }
 
   let openai: OpenAI;
   let resolvedEnv: ReturnType<typeof env>;
@@ -197,15 +226,36 @@ export async function POST(req: NextRequest) {
       try {
         send({ stage: 'transcribing' });
 
+        // Pull the file out of Vercel Blob. The 4.5 MB function body limit
+        // doesn't apply because the original upload went directly to Blob;
+        // /api/transcribe only ever sees a tiny JSON payload.
+        const blobRes = await fetch(blobUrl, { signal: req.signal });
+        if (!blobRes.ok) {
+          return fail(
+            'API_ERROR',
+            `Could not retrieve uploaded file from storage (${blobRes.status}).`
+          );
+        }
+        const inputBuffer = Buffer.from(await blobRes.arrayBuffer());
+        const blobContentType =
+          blobRes.headers.get('content-type') ?? 'application/octet-stream';
+
+        if (inputBuffer.length > MAX_BYTES) {
+          return fail(
+            'FILE_TOO_LARGE',
+            `File is larger than ${Math.round(MAX_BYTES / 1024 / 1024)} MB.`
+          );
+        }
+
         // Whisper picks its parser by filename extension. The user's filename
         // might have wrong case or even wrong extension (e.g. a QuickTime
         // file renamed to .mp3). Detect the real format from magic bytes
         // first; fall back to the original (lowercased) extension.
-        const peekBuf = Buffer.from(await file.slice(0, 32).arrayBuffer());
+        const peekBuf = inputBuffer.subarray(0, 32);
         const detectedExt = detectExtensionByMagic(peekBuf);
-        const lastDot = file.name.lastIndexOf('.');
+        const lastDot = filename.lastIndexOf('.');
         const originalExt =
-          lastDot === -1 ? '' : file.name.slice(lastDot).toLowerCase();
+          lastDot === -1 ? '' : filename.slice(lastDot).toLowerCase();
 
         // Brands inside ftyp boxes that Whisper accepts as `.m4a`/`.mp4`.
         // QuickTime (`qt  `) is not in this list and must be transcoded.
@@ -244,11 +294,10 @@ export async function POST(req: NextRequest) {
         if (needsTranscode) {
           console.log(
             '[transcribe] transcoding to mp3: file=%s brand=%s',
-            file.name,
+            filename,
             ftypBrand ?? '(none)'
           );
-          const inputBuf = Buffer.from(await file.arrayBuffer());
-          const mp3Buf = await transcodeToMp3(inputBuf, req.signal);
+          const mp3Buf = await transcodeToMp3(inputBuffer, req.signal);
           fileForApi = await toFile(mp3Buf, 'audio.mp3', {
             type: 'audio/mpeg',
           });
@@ -262,8 +311,10 @@ export async function POST(req: NextRequest) {
             '.flac': 'audio/flac',
             '.webm': 'audio/webm',
           };
-          const contentType = contentTypeByExt[ext] ?? file.type;
-          fileForApi = await toFile(file, `audio${ext}`, { type: contentType });
+          const contentType = contentTypeByExt[ext] ?? blobContentType;
+          fileForApi = await toFile(inputBuffer, `audio${ext}`, {
+            type: contentType,
+          });
         }
 
         const MAX_ATTEMPTS = 3;
@@ -333,7 +384,7 @@ export async function POST(req: NextRequest) {
         }
 
         const result: TranscriptionResult = {
-          filename: file.name,
+          filename,
           durationSec: duration,
           raw,
           cleanTranscript: cleaned.cleanTranscript,
@@ -400,6 +451,12 @@ export async function POST(req: NextRequest) {
         fail('API_ERROR', 'Failed to process audio. Please try again.');
       } finally {
         req.signal.removeEventListener('abort', onAbort);
+        // Best-effort: delete the uploaded blob now that we're done with
+        // it. If it fails (e.g. token expired), leave it — Vercel storage
+        // is cheap and stale uploads can be cleaned up later.
+        del(blobUrl).catch(() => {
+          // ignore
+        });
       }
     },
   });

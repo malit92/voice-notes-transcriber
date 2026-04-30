@@ -1,3 +1,4 @@
+import { upload } from '@vercel/blob/client';
 import type { AppErrorCode, Stage, TranscriptionResult } from '@/types';
 
 export class TranscriptionError extends Error {
@@ -36,17 +37,36 @@ export async function transcribeFile(
   onStage: (stage: Stage) => void,
   signal?: AbortSignal
 ): Promise<TranscriptionResult> {
-  const formData = new FormData();
-  formData.append('file', file);
-  formData.append('language', language);
-
   onStage('uploading');
+
+  // Upload directly to Vercel Blob via a signed token from /api/blob-upload.
+  // This bypasses the 4.5 MB Vercel function body limit.
+  let blob: { url: string };
+  try {
+    blob = await upload(file.name, file, {
+      access: 'public',
+      handleUploadUrl: '/api/blob-upload',
+      contentType: file.type || undefined,
+      abortSignal: signal,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    throw new TranscriptionError(
+      'NETWORK',
+      err instanceof Error ? err.message : 'Upload failed.'
+    );
+  }
 
   let res: Response;
   try {
     res = await fetch('/api/transcribe', {
       method: 'POST',
-      body: formData,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        blobUrl: blob.url,
+        filename: file.name,
+        language,
+      }),
       signal,
     });
   } catch (err) {
