@@ -10,11 +10,6 @@ export class TranscriptionError extends Error {
   }
 }
 
-type StreamEvent =
-  | { stage: Exclude<Stage, 'completed' | 'uploading'> }
-  | { stage: 'completed'; result: TranscriptionResult }
-  | { stage: 'error'; error: { code?: string; message?: string } };
-
 const KNOWN_ERROR_CODES: AppErrorCode[] = [
   'INVALID_FORMAT',
   'FILE_TOO_LARGE',
@@ -31,6 +26,52 @@ function toErrorCode(code: string | undefined): AppErrorCode {
     : 'UNKNOWN';
 }
 
+async function postJson<T>(
+  url: string,
+  body: unknown,
+  signal?: AbortSignal
+): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    throw new TranscriptionError('NETWORK', 'Network error. Check your connection.');
+  }
+
+  if (!res.ok) {
+    let parsed: { error?: { code?: string; message?: string } } = {};
+    try {
+      parsed = await res.json();
+    } catch {
+      // ignore
+    }
+    throw new TranscriptionError(
+      toErrorCode(parsed.error?.code),
+      parsed.error?.message ?? `Request failed (${res.status}).`
+    );
+  }
+
+  return (await res.json()) as T;
+}
+
+type TranscribeResponse = {
+  raw: string;
+  durationSec: number;
+  filename: string;
+};
+
+type CleanResponse = {
+  cleanTranscript: string;
+  summary: { tldr: string; bullets: string[] };
+  actionItems: { text: string }[];
+};
+
 export async function transcribeFile(
   file: File,
   language: string,
@@ -39,8 +80,8 @@ export async function transcribeFile(
 ): Promise<TranscriptionResult> {
   onStage('uploading');
 
-  // Upload directly to Vercel Blob via a signed token from /api/blob-upload.
-  // This bypasses the 4.5 MB Vercel function body limit.
+  // Step 1: upload directly to Vercel Blob via a signed token from
+  // /api/blob-upload. Bypasses the 4.5 MB Vercel function body limit.
   let blob: { url: string };
   try {
     blob = await upload(file.name, file, {
@@ -57,127 +98,42 @@ export async function transcribeFile(
     );
   }
 
-  let res: Response;
-  try {
-    res = await fetch('/api/transcribe', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        blobUrl: blob.url,
-        filename: file.name,
-        language,
-      }),
-      signal,
-    });
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') throw err;
-    throw new TranscriptionError('NETWORK', 'Network error. Check your connection.');
-  }
+  // Step 2: Whisper transcription via /api/transcribe. The route deletes
+  // the blob in its `finally` block once the response is sent.
+  onStage('transcribing');
+  const transcribed = await postJson<TranscribeResponse>(
+    '/api/transcribe',
+    { blobUrl: blob.url, filename: file.name, language },
+    signal
+  );
 
-  if (!res.ok) {
-    let body: { error?: { code?: string; message?: string } } = {};
-    try {
-      body = await res.json();
-    } catch {
-      // ignore
-    }
-    throw new TranscriptionError(
-      toErrorCode(body.error?.code),
-      body.error?.message ?? `Request failed (${res.status}).`
-    );
-  }
+  // Step 3: gpt-4o cleanup via /api/clean. Splitting from /api/transcribe
+  // gives each function its own 60s budget on Vercel Hobby — long audio
+  // would otherwise time out the combined call.
+  onStage('cleaning');
+  const cleaned = await postJson<CleanResponse>(
+    '/api/clean',
+    { raw: transcribed.raw },
+    signal
+  );
 
-  if (!res.body) {
-    throw new TranscriptionError('API_ERROR', 'No response stream from the server.');
-  }
-
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-  let result: TranscriptionResult | null = null;
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-
-      let newlineIdx: number;
-      while ((newlineIdx = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, newlineIdx).trim();
-        buffer = buffer.slice(newlineIdx + 1);
-        if (!line) continue;
-
-        let event: StreamEvent;
-        try {
-          event = JSON.parse(line) as StreamEvent;
-        } catch {
-          continue;
-        }
-
-        if (event.stage === 'transcribing' || event.stage === 'cleaning') {
-          onStage(event.stage);
-        } else if (event.stage === 'completed') {
-          onStage('completed');
-          result = event.result;
-        } else if (event.stage === 'error') {
-          throw new TranscriptionError(
-            toErrorCode(event.error?.code),
-            event.error?.message ?? 'Transcription failed.'
-          );
-        }
-      }
-    }
-  } finally {
-    try {
-      reader.releaseLock();
-    } catch {
-      // ignore — already released or aborted
-    }
-  }
-
-  if (!result) {
-    throw new TranscriptionError('API_ERROR', 'Server closed the stream without a result.');
-  }
-
-  return result;
+  onStage('completed');
+  return {
+    filename: transcribed.filename,
+    durationSec: transcribed.durationSec,
+    raw: transcribed.raw,
+    cleanTranscript: cleaned.cleanTranscript,
+    summary: cleaned.summary,
+    actionItems: cleaned.actionItems.map((it, i) => ({
+      id: `ai-${i}`,
+      text: it.text,
+    })),
+  };
 }
-
-type CleanResponse = {
-  cleanTranscript: string;
-  summary: { tldr: string; bullets: string[] };
-  actionItems: { text: string }[];
-};
 
 export async function recleanTranscript(
   raw: string,
   signal?: AbortSignal
 ): Promise<CleanResponse> {
-  let res: Response;
-  try {
-    res = await fetch('/api/clean', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ raw }),
-      signal,
-    });
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') throw err;
-    throw new TranscriptionError('NETWORK', 'Network error. Check your connection.');
-  }
-
-  if (!res.ok) {
-    let body: { error?: { code?: string; message?: string } } = {};
-    try {
-      body = await res.json();
-    } catch {
-      // ignore
-    }
-    throw new TranscriptionError(
-      toErrorCode(body.error?.code),
-      body.error?.message ?? `Request failed (${res.status}).`
-    );
-  }
-
-  return (await res.json()) as CleanResponse;
+  return postJson<CleanResponse>('/api/clean', { raw }, signal);
 }
