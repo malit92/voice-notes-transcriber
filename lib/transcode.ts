@@ -23,21 +23,22 @@ export async function findFfmpeg(): Promise<string | null> {
     return cachedFfmpegPath;
   }
 
-  // ffmpeg-installer ships per-arch binaries for darwin/linux/win32-{ia32,x64}
-  // — covers the Vercel runtime (linux-x64). Resolves to null on win32-arm64
-  // (no subpackage installed), so we fall through to winget lookup.
+  // ffmpeg-static downloads a single binary at install time for the host
+  // platform. Declared as an optionalDependency so postinstall failure on
+  // unsupported arches (e.g. win32-arm64) doesn't break `npm install` —
+  // we just fall through to the winget lookup for local dev.
   try {
-    const installer = (await import('@ffmpeg-installer/ffmpeg')) as {
-      path?: string;
-      default?: { path?: string };
-    };
-    const installerPath = installer.path ?? installer.default?.path;
-    if (installerPath && existsSync(installerPath)) {
-      cachedFfmpegPath = installerPath;
+    const mod = (await import('ffmpeg-static')) as
+      | { default?: string | null }
+      | string;
+    const staticPath =
+      typeof mod === 'string' ? mod : (mod.default ?? null);
+    if (staticPath && existsSync(staticPath)) {
+      cachedFfmpegPath = staticPath;
       return cachedFfmpegPath;
     }
   } catch {
-    // package missing or no binary for this platform — keep going
+    // package not available on this platform — fall through
   }
 
   if (process.platform === 'win32') {

@@ -47,11 +47,15 @@ const securityHeaders = [
 const config: NextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
-  // Vercel's node-file-trace doesn't see the native ffmpeg binary inside
-  // @ffmpeg-installer because it's loaded dynamically. Tell Next.js to
-  // bundle the whole package with the transcribe route.
+  // ffmpeg-static computes its binary path via __dirname; if Next bundles
+  // its index.js, __dirname becomes some chunks/ folder where the actual
+  // binary doesn't sit. Mark it external so it stays in node_modules at
+  // runtime and __dirname resolves correctly.
+  serverExternalPackages: ['ffmpeg-static'],
+  // Even with the package external, NFT only traces the JS — explicitly
+  // include the native binary alongside the function bundle.
   outputFileTracingIncludes: {
-    '/api/transcribe': ['./node_modules/@ffmpeg-installer/**/*'],
+    '/api/transcribe': ['./node_modules/ffmpeg-static/**/*'],
   },
   async headers() {
     return [
