@@ -2,12 +2,6 @@
 
 import { Moon, Sun } from 'lucide-react';
 
-declare global {
-  interface Document {
-    startViewTransition?: (callback: () => void) => { ready: Promise<void>; finished: Promise<void> };
-  }
-}
-
 export function ThemeToggle() {
   const toggle = () => {
     const apply = () => {
