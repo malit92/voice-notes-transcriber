@@ -1,0 +1,204 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --color-bg: #FAFAF9;
+  --color-surface: #FFFFFF;
+  --color-surface-2: #F5F5F4;
+  --color-line: #E7E5E4;
+  --color-line-strong: #D6D3D1;
+  --color-fg: #0C0A09;
+  --color-fg-muted: #57534E;
+  --color-fg-subtle: #A8A29E;
+  --color-accent: #4F46E5;
+  --color-accent-hover: #4338CA;
+  --color-accent-soft: #EEF2FF;
+  --color-success: #15803D;
+  --color-warning: #B45309;
+  --color-danger: #B91C1C;
+  --color-danger-soft: #FEF2F2;
+
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: var(--font-jetbrains-mono), ui-monospace, "SF Mono", Menlo, monospace;
+
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+
+  --shadow-card: 0 1px 2px 0 rgb(0 0 0 / 0.025), 0 4px 12px -2px rgb(0 0 0 / 0.04);
+  --shadow-card-hover: 0 1px 2px 0 rgb(0 0 0 / 0.04), 0 12px 28px -6px rgb(0 0 0 / 0.08);
+  --shadow-floating: 0 1px 3px 0 rgb(0 0 0 / 0.06), 0 16px 40px -8px rgb(0 0 0 / 0.12);
+  --shadow-inset-accent: inset 0 0 0 1px var(--color-accent);
+
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-spring: cubic-bezier(0.5, 1.5, 0.5, 1);
+}
+
+@layer base {
+  :root {
+    color-scheme: light;
+  }
+
+  .dark {
+    color-scheme: dark;
+    --color-bg: #0A0A0A;
+    --color-surface: #111111;
+    --color-surface-2: #181818;
+    --color-line: #1F1F1F;
+    --color-line-strong: #2A2A2A;
+    --color-fg: #FAFAF9;
+    --color-fg-muted: #A3A3A3;
+    --color-fg-subtle: #525252;
+    --color-accent: #818CF8;
+    --color-accent-hover: #A5B4FC;
+    --color-accent-soft: rgba(129, 140, 248, 0.10);
+    --color-success: #4ADE80;
+    --color-warning: #FBBF24;
+    --color-danger: #F87171;
+    --color-danger-soft: rgba(248, 113, 113, 0.08);
+
+    --shadow-card: 0 1px 2px 0 rgb(0 0 0 / 0.4), 0 4px 12px -2px rgb(0 0 0 / 0.3);
+    --shadow-card-hover: 0 1px 2px 0 rgb(0 0 0 / 0.5), 0 12px 28px -6px rgb(0 0 0 / 0.4);
+    --shadow-floating: 0 1px 3px 0 rgb(0 0 0 / 0.6), 0 16px 40px -8px rgb(0 0 0 / 0.5);
+  }
+
+  html {
+    -webkit-text-size-adjust: 100%;
+    text-rendering: optimizeLegibility;
+    scroll-behavior: smooth;
+    scroll-padding-top: 80px;
+  }
+
+  body {
+    background: var(--color-bg);
+    color: var(--color-fg);
+    font-family: var(--font-sans);
+    font-feature-settings: "ss01", "cv11";
+    min-height: 100dvh;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* Tabular figures only on numeric blocks (mono) — keeps body text proportional. */
+  .font-mono,
+  [class~="font-mono"],
+  code,
+  pre {
+    font-feature-settings: "tnum";
+  }
+
+  ::selection {
+    background: var(--color-accent-soft);
+    color: var(--color-accent);
+  }
+
+  button {
+    cursor: pointer;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+  }
+
+  :focus-visible {
+    outline: none;
+  }
+
+  /* Smooth crossfade between themes (View Transitions API). */
+  ::view-transition-old(root),
+  ::view-transition-new(root) {
+    animation-duration: 220ms;
+    animation-timing-function: var(--ease-out-expo);
+    mix-blend-mode: normal;
+  }
+}
+
+@layer utilities {
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .shadow-card {
+    box-shadow: var(--shadow-card);
+  }
+
+  .shadow-card-hover {
+    box-shadow: var(--shadow-card-hover);
+  }
+
+  .shadow-floating {
+    box-shadow: var(--shadow-floating);
+  }
+
+  .text-balance {
+    text-wrap: balance;
+  }
+
+  .text-pretty {
+    text-wrap: pretty;
+  }
+}
+
+/* ── Animations ──────────────────────────────────────────────────────── */
+
+@keyframes fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes fade-in {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}
+
+@keyframes shimmer {
+  0%   { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+@keyframes soft-pulse {
+  0%, 100% { opacity: 1; }
+  50%      { opacity: 0.55; }
+}
+
+.animate-fade-up {
+  animation: fade-up 360ms var(--ease-out-expo) both;
+}
+
+.animate-fade-in {
+  animation: fade-in 220ms ease-out both;
+}
+
+.animate-soft-pulse {
+  animation: soft-pulse 2.4s ease-in-out infinite;
+}
+
+.skeleton {
+  background: linear-gradient(
+    90deg,
+    var(--color-surface-2) 0%,
+    var(--color-line) 50%,
+    var(--color-surface-2) 100%
+  );
+  background-size: 200% 100%;
+  animation: shimmer 1.6s linear infinite;
+  border-radius: 4px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0ms !important;
+    scroll-behavior: auto !important;
+  }
+}
