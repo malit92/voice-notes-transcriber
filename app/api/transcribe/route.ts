@@ -1,9 +1,14 @@
 import type { NextRequest } from 'next/server';
-import OpenAI from 'openai';
+import OpenAI, { toFile } from 'openai';
 import { env } from '@/lib/env';
 import { rateLimit } from '@/lib/rate-limit';
 import { validateAudioFile } from '@/lib/validation';
 import { cleanupTranscript } from '@/lib/cleanup';
+import {
+  transcodeToMp3,
+  FfmpegMissingError,
+  FfmpegTranscodeError,
+} from '@/lib/transcode';
 import type { TranscriptionResult } from '@/types';
 
 export const runtime = 'nodejs';
@@ -97,6 +102,67 @@ export async function POST(req: NextRequest) {
   const sleep = (ms: number) =>
     new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+  // Detect actual audio container from magic bytes. Whisper picks its parser
+  // based on filename extension, so a file named `.mp3` whose content is
+  // actually an MP4/M4A container fails. We rename based on real content.
+  const detectExtensionByMagic = (peek: Buffer): string | null => {
+    if (peek.length < 12) return null;
+    // ID3v2 tag → mp3
+    if (peek[0] === 0x49 && peek[1] === 0x44 && peek[2] === 0x33) return '.mp3';
+    // MPEG audio frame sync (FF Ex / FF Fx) → mp3
+    if (peek[0] === 0xff && (peek[1] & 0xe0) === 0xe0) return '.mp3';
+    // ISO BMFF / MP4 / M4A / MOV — `ftyp` at offset 4..7
+    if (
+      peek[4] === 0x66 &&
+      peek[5] === 0x74 &&
+      peek[6] === 0x79 &&
+      peek[7] === 0x70
+    ) {
+      return '.m4a';
+    }
+    // RIFF....WAVE
+    if (
+      peek[0] === 0x52 &&
+      peek[1] === 0x49 &&
+      peek[2] === 0x46 &&
+      peek[3] === 0x46 &&
+      peek[8] === 0x57 &&
+      peek[9] === 0x41 &&
+      peek[10] === 0x56 &&
+      peek[11] === 0x45
+    ) {
+      return '.wav';
+    }
+    // OggS
+    if (
+      peek[0] === 0x4f &&
+      peek[1] === 0x67 &&
+      peek[2] === 0x67 &&
+      peek[3] === 0x53
+    ) {
+      return '.ogg';
+    }
+    // fLaC
+    if (
+      peek[0] === 0x66 &&
+      peek[1] === 0x4c &&
+      peek[2] === 0x61 &&
+      peek[3] === 0x43
+    ) {
+      return '.flac';
+    }
+    // EBML (Matroska/WebM)
+    if (
+      peek[0] === 0x1a &&
+      peek[1] === 0x45 &&
+      peek[2] === 0xdf &&
+      peek[3] === 0xa3
+    ) {
+      return '.webm';
+    }
+    return null;
+  };
+
   const encoder = new TextEncoder();
 
   const stream = new ReadableStream({
@@ -131,6 +197,75 @@ export async function POST(req: NextRequest) {
       try {
         send({ stage: 'transcribing' });
 
+        // Whisper picks its parser by filename extension. The user's filename
+        // might have wrong case or even wrong extension (e.g. a QuickTime
+        // file renamed to .mp3). Detect the real format from magic bytes
+        // first; fall back to the original (lowercased) extension.
+        const peekBuf = Buffer.from(await file.slice(0, 32).arrayBuffer());
+        const detectedExt = detectExtensionByMagic(peekBuf);
+        const lastDot = file.name.lastIndexOf('.');
+        const originalExt =
+          lastDot === -1 ? '' : file.name.slice(lastDot).toLowerCase();
+
+        // Brands inside ftyp boxes that Whisper accepts as `.m4a`/`.mp4`.
+        // QuickTime (`qt  `) is not in this list and must be transcoded.
+        const WHISPER_FTYP_BRANDS = new Set([
+          'M4A ',
+          'M4B ',
+          'M4V ',
+          'mp41',
+          'mp42',
+          'isom',
+          'iso2',
+          'iso4',
+          'iso5',
+          'iso6',
+          'avc1',
+          'dash',
+          'f4v ',
+        ]);
+        const isFtyp =
+          peekBuf[4] === 0x66 &&
+          peekBuf[5] === 0x74 &&
+          peekBuf[6] === 0x79 &&
+          peekBuf[7] === 0x70;
+        const ftypBrand = isFtyp
+          ? peekBuf.slice(8, 12).toString('latin1')
+          : null;
+        const isUnsupportedFtyp =
+          isFtyp && ftypBrand !== null && !WHISPER_FTYP_BRANDS.has(ftypBrand);
+
+        // Decide whether to transcode. Convert if format is genuinely
+        // unsupported (e.g. QuickTime brand `qt  `) or unrecognized entirely.
+        const needsTranscode =
+          isUnsupportedFtyp || (detectedExt === null && originalExt === '');
+
+        let fileForApi;
+        if (needsTranscode) {
+          console.log(
+            '[transcribe] transcoding to mp3: file=%s brand=%s',
+            file.name,
+            ftypBrand ?? '(none)'
+          );
+          const inputBuf = Buffer.from(await file.arrayBuffer());
+          const mp3Buf = await transcodeToMp3(inputBuf, req.signal);
+          fileForApi = await toFile(mp3Buf, 'audio.mp3', {
+            type: 'audio/mpeg',
+          });
+        } else {
+          const ext = detectedExt ?? (originalExt || '.mp3');
+          const contentTypeByExt: Record<string, string> = {
+            '.mp3': 'audio/mpeg',
+            '.m4a': 'audio/mp4',
+            '.wav': 'audio/wav',
+            '.ogg': 'audio/ogg',
+            '.flac': 'audio/flac',
+            '.webm': 'audio/webm',
+          };
+          const contentType = contentTypeByExt[ext] ?? file.type;
+          fileForApi = await toFile(file, `audio${ext}`, { type: contentType });
+        }
+
         const MAX_ATTEMPTS = 3;
         let transcription: Awaited<
           ReturnType<typeof openai.audio.transcriptions.create>
@@ -140,7 +275,7 @@ export async function POST(req: NextRequest) {
           try {
             transcription = await openai.audio.transcriptions.create(
               {
-                file,
+                file: fileForApi,
                 model: resolvedEnv.OPENAI_TRANSCRIBE_MODEL,
                 response_format: 'verbose_json',
                 temperature: 0,
@@ -232,11 +367,31 @@ export async function POST(req: NextRequest) {
           err instanceof Error ? err.message : err
         );
 
+        if (err instanceof FfmpegMissingError) {
+          return fail(
+            'API_ERROR',
+            'Audio conversion tool (ffmpeg) is not installed on the server. Run `winget install Gyan.FFmpeg` and restart the dev server.'
+          );
+        }
+        if (err instanceof FfmpegTranscodeError) {
+          return fail(
+            'INVALID_FORMAT',
+            'Could not decode this audio file. The file may be corrupted or use an unsupported codec.'
+          );
+        }
+
         if (err instanceof OpenAI.APIError) {
           if (err.status === 429) {
             return fail('RATE_LIMIT', 'Upstream rate limit hit. Wait a moment and retry.');
           }
           if (err.status && err.status >= 400 && err.status < 500) {
+            const msg = err.message || '';
+            if (/Invalid file format/i.test(msg)) {
+              return fail(
+                'INVALID_FORMAT',
+                'OpenAI Whisper does not support this file format (likely a QuickTime/MOV container). Please convert the file to .mp3 or .m4a (e.g. with VLC, Audacity, or an online converter) and upload again.'
+              );
+            }
             return fail('API_ERROR', 'The audio could not be processed.');
           }
           return fail('API_ERROR', 'Upstream error. Please try again.');
