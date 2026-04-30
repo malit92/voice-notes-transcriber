@@ -3,6 +3,10 @@
   "regions": ["iad1"],
   "functions": {
     "app/api/transcribe/route.ts": {
+      "maxDuration": 60,
+      "memory": 1024
+    },
+    "app/api/clean/route.ts": {
       "maxDuration": 60
     }
   }

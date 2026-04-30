@@ -10,16 +10,34 @@ let cachedFfmpegPath: string | null | undefined;
 /**
  * Locate the ffmpeg binary. Tries:
  *   1. FFMPEG_PATH env var (explicit override)
- *   2. `ffmpeg` from PATH (normal case after `winget install Gyan.FFmpeg`)
- *   3. Known winget install location on Windows
+ *   2. `@ffmpeg-installer/ffmpeg` (Linux/macOS/win32-x64 — Vercel runtime)
+ *   3. Known winget install location on Windows (local dev on win32-arm64)
+ *   4. `ffmpeg` from PATH (last resort)
  */
-export function findFfmpeg(): string | null {
+export async function findFfmpeg(): Promise<string | null> {
   if (cachedFfmpegPath !== undefined) return cachedFfmpegPath;
 
   const fromEnv = process.env.FFMPEG_PATH;
   if (fromEnv && existsSync(fromEnv)) {
     cachedFfmpegPath = fromEnv;
     return cachedFfmpegPath;
+  }
+
+  // ffmpeg-installer ships per-arch binaries for darwin/linux/win32-{ia32,x64}
+  // — covers the Vercel runtime (linux-x64). Resolves to null on win32-arm64
+  // (no subpackage installed), so we fall through to winget lookup.
+  try {
+    const installer = (await import('@ffmpeg-installer/ffmpeg')) as {
+      path?: string;
+      default?: { path?: string };
+    };
+    const installerPath = installer.path ?? installer.default?.path;
+    if (installerPath && existsSync(installerPath)) {
+      cachedFfmpegPath = installerPath;
+      return cachedFfmpegPath;
+    }
+  } catch {
+    // package missing or no binary for this platform — keep going
   }
 
   if (process.platform === 'win32') {
@@ -84,7 +102,7 @@ export async function transcodeToMp3(
   input: Buffer,
   signal?: AbortSignal
 ): Promise<Buffer> {
-  const ffmpegBin = findFfmpeg();
+  const ffmpegBin = await findFfmpeg();
   if (!ffmpegBin) throw new FfmpegMissingError();
 
   const tmpInput = path.join(

@@ -47,6 +47,12 @@ const securityHeaders = [
 const config: NextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
+  // Vercel's node-file-trace doesn't see the native ffmpeg binary inside
+  // @ffmpeg-installer because it's loaded dynamically. Tell Next.js to
+  // bundle the whole package with the transcribe route.
+  outputFileTracingIncludes: {
+    '/api/transcribe': ['./node_modules/@ffmpeg-installer/**/*'],
+  },
   async headers() {
     return [
       {
